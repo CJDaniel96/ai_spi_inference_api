@@ -30,7 +30,11 @@ from app.application.operations import (
 from app.core.config import AppConfig
 from app.core.logging import get_logger
 from app.infrastructure.async_io import call_io
-from app.infrastructure.deadline_io import DeadlineExceeded, DeadlineIO
+from app.infrastructure.deadline_io import (
+    DeadlineExceeded,
+    DeadlineIO,
+    IOWorkerStillRunning,
+)
 from app.infrastructure.input.sinic_folder_input import FileSettleTracker
 from app.infrastructure.local_store import ControllerLock
 from app.infrastructure.output.sinic_csv_output import PublishCompletionUnknown
@@ -61,6 +65,7 @@ class Controller:
         self._background_runs = {}
         self._once_results = None
         self._discovery_lane = None
+        self._discovery_stop_pending = False
         self._warm_task = None
         self._worker_task = None
         self._maintenance_task = None
@@ -114,102 +119,132 @@ class Controller:
             run.last_error,
         )
 
+    async def _read_discovery(self, function, *args, path, timeout):
+        try:
+            return await self._io(
+                self._discovery_lane, function, *args, timeout=timeout
+            )
+        except IOWorkerStillRunning as exc:
+            self._discovery_stop_pending = True
+            failure = exc.__cause__ or exc.__context__
+            if isinstance(failure, asyncio.CancelledError):
+                raise asyncio.CancelledError from exc
+            reason = f"{failure} ({exc})" if failure else str(exc)
+            raise DeadlineExceeded(
+                f"{function.__name__} {path}: {reason}", uncertain=True
+            ) from exc
+        except DeadlineExceeded as exc:
+            self._discovery_lane = None
+            raise DeadlineExceeded(
+                f"{function.__name__} {path}: {exc}", uncertain=exc.uncertain
+            ) from exc
+        except (OSError, EOFError):
+            self._discovery_lane = None
+            raise
+
     async def _discover(self, target_date: date | None = None):
+        if self._discovery_stop_pending:
+            try:
+                self._discovery_lane.close()
+            except IOWorkerStillRunning as exc:
+                raise DeadlineExceeded(
+                    "Previous discovery worker is still stopping"
+                ) from exc
+            self._discovery_lane = None
+            self._discovery_stop_pending = False
+        watch_root = Path(self.config.paths.watch_root)
+        timeout = self.config.runtime.discovery_timeout_seconds
         if self._discovery_lane is None:
-            self._discovery_lane = await self._new_lane()
+            self._discovery_lane = self.io_factory()
+            await self._read_discovery(
+                ingest_io.ping,
+                path=watch_root,
+                timeout=self.config.runtime.io_startup_timeout_seconds,
+            )
             self.log.info(
                 "event=discovery.ready watch_root=%s scan_timeout_seconds=%s",
                 self.config.paths.watch_root,
                 self.config.runtime.discovery_timeout_seconds,
             )
         lane = self._discovery_lane
-        timeout = self.config.runtime.discovery_timeout_seconds
         registered = 0
-        try:
-            folders = await self._io(
-                lane,
-                ingest_io.candidates,
-                self.config.processing.image_extensions,
-                Path(self.config.paths.watch_root),
-                target_date,
+        folders = await self._read_discovery(
+            ingest_io.candidates,
+            self.config.processing.image_extensions,
+            watch_root,
+            target_date,
+            path=watch_root,
+            timeout=timeout,
+        )
+        for key in list(self._deferred):
+            if key[0] not in folders:
+                del self._deferred[key]
+        for folder in folders:
+            if folder in self._busy_folders or any(
+                run.source_folder == str(folder)
+                for run in self._background_runs.values()
+            ):
+                continue
+            signatures = await self._read_discovery(
+                ingest_io.pending_csv_snapshot,
+                folder,
+                path=folder,
                 timeout=timeout,
             )
+            current = {signature[0]: signature for signature in signatures}
             for key in list(self._deferred):
-                if key[0] not in folders:
+                if key[0] == folder and key[1] not in current:
                     del self._deferred[key]
-            for folder in folders:
-                if folder in self._busy_folders or any(
-                    run.source_folder == str(folder)
-                    for run in self._background_runs.values()
+            names = []
+            for name, signature in current.items():
+                previous = self._deferred.get((folder, name))
+                if (
+                    previous
+                    and previous[0] == signature
+                    and (previous[1] is None or time.time() < previous[1])
                 ):
                     continue
-                _, signatures, _ = await self._io(
-                    lane,
-                    ingest_io.inspect_source,
-                    self.config.processing.image_extensions,
-                    folder,
-                    timeout=timeout,
-                )
-                current = {signature[0]: signature for signature in signatures}
-                for key in list(self._deferred):
-                    if key[0] == folder and key[1] not in current:
-                        del self._deferred[key]
-                names = []
-                for name, signature in current.items():
-                    previous = self._deferred.get((folder, name))
-                    if (
-                        previous
-                        and previous[0] == signature
-                        and (previous[1] is None or time.time() < previous[1])
-                    ):
-                        continue
-                    names.append(name)
-                if not names:
-                    continue
-                run_id = uuid.uuid4().hex
-                backup = (
-                    Path(self.config.paths.backup_output_root)
-                    / datetime.strptime(folder.name, "%Y%m%d%H%M%S").date().isoformat()
-                    / folder.name
-                )
-                run = InspectionRun(
-                    folder.name,
-                    run_id,
-                    str(folder),
-                    str(backup),
-                    tuple(names),
-                    time.time(),
-                    self.config.model_dump(),
-                    workspace_folder=str(self.artifacts / run_id),
-                    source_signatures={name: current[name] for name in names},
-                    export_status="pending"
-                    if self.config.minifi.enabled
-                    else "disabled",
-                )
-                self._busy_folders.add(folder)
-                self.jobs[run_id] = run
-                try:
-                    await self._save(run, lane, "job.queued")
-                except BaseException:
-                    self.jobs.pop(run_id)
-                    self._busy_folders.discard(folder)
-                    raise
-                self._queue.put_nowait((run, current))
-                registered += 1
-                if self._once_results is not None:
-                    self._once_results[run_id] = run
-            if registered or time.monotonic() - self._scan_logged_at >= 30:
-                self.log.info(
-                    "event=discovery.scan candidates=%s queued=%s pending=%s",
-                    len(folders),
-                    registered,
-                    len(self.jobs),
-                )
-                self._scan_logged_at = time.monotonic()
-        except BaseException:
-            lane.close()
-            self._discovery_lane = None
-            raise
+                names.append(name)
+            if not names:
+                continue
+            run_id = uuid.uuid4().hex
+            backup = (
+                Path(self.config.paths.backup_output_root)
+                / datetime.strptime(folder.name, "%Y%m%d%H%M%S").date().isoformat()
+                / folder.name
+            )
+            run = InspectionRun(
+                folder.name,
+                run_id,
+                str(folder),
+                str(backup),
+                tuple(names),
+                time.time(),
+                self.config.model_dump(),
+                workspace_folder=str(self.artifacts / run_id),
+                source_signatures={name: current[name] for name in names},
+                export_status="pending" if self.config.minifi.enabled else "disabled",
+            )
+            self._busy_folders.add(folder)
+            self.jobs[run_id] = run
+            try:
+                await self._save(run, lane, "job.queued")
+            except BaseException:
+                self.jobs.pop(run_id)
+                self._busy_folders.discard(folder)
+                raise
+            self._queue.put_nowait((run, current))
+            registered += 1
+            if self._once_results is not None:
+                self._once_results[run_id] = run
+        if registered or time.monotonic() - self._scan_logged_at >= 30:
+            self.log.info(
+                "event=discovery.scan candidates=%s queued=%s pending=%s",
+                len(folders),
+                registered,
+                len(self.jobs),
+            )
+            self._scan_logged_at = time.monotonic()
 
     async def _prepare_input(self, run, lane):
         csv_settle = FileSettleTracker(
@@ -681,7 +716,7 @@ class Controller:
                     self._check_tasks()
                     try:
                         await self._discover(target_date)
-                    except (OSError, DeadlineExceeded) as exc:
+                    except (OSError, EOFError) as exc:
                         if once:
                             raise
                         if time.monotonic() - self._scan_warning_at >= 5:
@@ -714,6 +749,14 @@ class Controller:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         if self._discovery_lane is not None:
-            self._discovery_lane.close()
+            try:
+                self._discovery_lane.close()
+            except IOWorkerStillRunning:
+                if not self._discovery_stop_pending:
+                    raise
+                self.log.warning("Read-only discovery worker is still stopping")
+            else:
+                self._discovery_lane = None
+                self._discovery_stop_pending = False
         self.runtime.close()
         shutil.rmtree(self.artifacts, ignore_errors=True)

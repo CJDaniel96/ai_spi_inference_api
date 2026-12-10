@@ -32,6 +32,14 @@ def ping():
     return True
 
 
+def pending_csv_snapshot(folder):
+    """Discover pending CSVs without inspecting image metadata."""
+    csv_files = tuple(
+        path for path in folder.iterdir() if is_pending_csv(path) and path.is_file()
+    )
+    return SinicFolderInput.snapshot(MachineJobFiles(folder, csv_files, ()))
+
+
 def inspect_source(extensions, folder, csv_names=None):
     adapter = SinicFolderInput(extensions)
     job = adapter.load(folder)

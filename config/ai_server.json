@@ -6,9 +6,9 @@
     "station_id": "SPI"
   },
   "paths": {
-    "watch_root": "D:/spi_ai/output/01/sfcTemp",
-    "external_output_root": "D:/Dre/JQ_SPI_02_AI_API/data",
-    "backup_output_root": "D:/Dre/JQ_SPI_02_AI_API/backup"
+    "watch_root": "~/Downloads/simulation/InputCsv",
+    "external_output_root": "~/Downloads/simulation/OutputCsv",
+    "backup_output_root": "~/Downloads/simulation/backup"
   },
   "processing": {
     "folder_images_num_threshold": 60,
@@ -36,7 +36,7 @@
   "component_rules_path": "config/rules/sx_component_judge.json",
   "inference": {
     "obb": {
-      "model_path": "models/appearance/best.pt",
+      "model_path": "models/yolo26s-obb_2026-11-06_aug.pt",
       "device": "cuda:0",
       "imgsz": 640,
       "center_crop_ratio": 0.6,
@@ -64,7 +64,7 @@
   },
   "minifi": {
     "enabled": true,
-    "output_path": "D:/Project/AMR/Result/TEMP/spi"
+    "output_path": "~/Downloads/simulation/Result/TEMP/spi"
   },
   "logging": {
     "log_dir": "log",

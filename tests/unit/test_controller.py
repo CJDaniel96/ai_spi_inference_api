@@ -9,6 +9,7 @@ import pytest
 
 from app.application import controller as module
 from app.application.controller import Controller
+from app.infrastructure.deadline_io import DeadlineExceeded, IOWorkerStillRunning
 from app.infrastructure.output.sinic_csv_output import PublishCompletionUnknown
 from app.tools.spi_statistics import delivery_rows, job_rows
 from app.tools.spi_statistics import main as statistics_main
@@ -280,6 +281,74 @@ def test_continuous_scanning_detects_new_csv_and_live_done_removal(tmp_path):
         len(list(Path(config.paths.backup_output_root).glob("*/*/ai_result/run.json")))
         == 1
     )
+
+
+def test_continuous_scanning_recovers_after_discovery_worker_stops(tmp_path, caplog):
+    config = make_config(tmp_path)
+    first_source = write_job(config, job_id="20261109110000")
+    source = write_job(config)
+    lanes = []
+
+    class SlowStopIO(AsyncTestIO):
+        def __init__(self):
+            super().__init__()
+            self.stopping = False
+            self.exited = False
+            self.close_attempts = 0
+
+        def submit(self, function, *args, **kwargs):
+            assert not self.stopping
+            self.stopping = (
+                function is module.ingest_io.pending_csv_snapshot and args[0] == source
+            )
+            if not self.stopping:
+                super().submit(function, *args, **kwargs)
+
+        def poll(self):
+            if self.stopping:
+                raise DeadlineExceeded("test scan timeout", uncertain=True)
+            return super().poll()
+
+        def close(self):
+            self.close_attempts += 1
+            if self.stopping and not self.exited:
+                raise IOWorkerStillRunning("IO worker is still stopping")
+            super().close()
+
+    def io_factory():
+        lane = AsyncTestIO() if lanes else SlowStopIO()
+        lanes.append(lane)
+        return lane
+
+    runtime = FakeRuntime()
+    controller = Controller(config, runtime, io_factory=io_factory)
+
+    async def exercise():
+        task = asyncio.create_task(controller.run())
+        try:
+            await until(lambda: bool(lanes) and lanes[0].close_attempts >= 3)
+            assert not task.done()
+            assert controller._discovery_lane is lanes[0]
+            assert str(source) in caplog.text
+            assert list(source.glob("*.csv")) and not list(source.glob("*_DONE.csv"))
+            await until(
+                lambda: (
+                    bool(list(first_source.glob("*_DONE.csv"))) and not controller.jobs
+                )
+            )
+            assert controller._discovery_lane is lanes[0]
+            assert runtime.calls == 1
+            lanes[0].exited = True
+            await until(
+                lambda: bool(list(source.glob("*_DONE.csv"))) and not controller.jobs
+            )
+            assert runtime.calls == 2
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(exercise())
 
 
 def test_minifi_failure_does_not_resend_and_can_retry_from_committed_result(

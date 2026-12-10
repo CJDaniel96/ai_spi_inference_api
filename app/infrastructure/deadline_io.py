@@ -21,6 +21,10 @@ class DeadlineExceeded(TimeoutError):
         self.uncertain = uncertain
 
 
+class IOWorkerStillRunning(RuntimeError):
+    """The worker has not exited after a stop request."""
+
+
 def _serve(connection: Connection) -> None:
     try:
         while True:
@@ -55,6 +59,8 @@ class DeadlineIO:
         function_kwargs: dict | None = None,
     ) -> None:
         """Start one background operation without blocking the caller."""
+        if self._process is not None and self._connection is None:
+            raise IOWorkerStillRunning("IO worker is still stopping")
         if self._stop_at is not None:
             raise RuntimeError("IO lane already has a pending operation")
         remaining = deadline_at - time.time()
@@ -102,22 +108,33 @@ class DeadlineIO:
             raise
 
     def close(self) -> None:
-        if self._connection is not None:
-            self._connection.close()
-        if self._process is not None and self._process.pid is not None:
-            if self._process.is_alive():
-                self._process.terminate()
-            self._process.join(timeout=0.05)
-            if self._process.is_alive():
-                self._process.kill()
-                self._process.join(timeout=0.5)
-            if self._process.is_alive():
-                # Never release ownership of a possible late file writer.
-                # Retain the handle and stop its owner before workspace cleanup.
-                raise RuntimeError("IO worker could not be stopped; workspace retained")
-        self._process = None
-        self._connection = None
+        connection, self._connection = self._connection, None
         self._stop_at = self._deadline_at = None
+        if connection is not None:
+            connection.close()
+        process = self._process
+        if process is not None and process.pid is not None:
+            if connection is not None:
+                try:
+                    if process.is_alive():
+                        process.terminate()
+                        process.join(timeout=0.05)
+                    if process.is_alive():
+                        process.kill()
+                        process.join(timeout=0.5)
+                except OSError as exc:
+                    if process.is_alive():
+                        raise IOWorkerStillRunning(
+                            f"IO worker stop failed: {exc}"
+                        ) from exc
+            if process.is_alive():
+                # Keep the handle until Windows reports that pending I/O has ended.
+                raise IOWorkerStillRunning("IO worker is still stopping")
+            process.join(timeout=0)
+        self._process = None
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except IOWorkerStillRunning:
+            pass

@@ -173,6 +173,14 @@ measurement_statistics.bat "D:\SPI\backup" --start-date 2026-11-01 --end-date 20
 
 參數、分組方式與 CSV 欄位見 [量測超限分布統計](docs/spi_statistics.md#量測超限分布統計每-5-單位)。
 
+若要直接讀取 exported CSV，試算指定元件在自訂面積上下限下的 OK／NG 數量：
+
+```bat
+component_area_statistics.bat "D:\AI_SPI\sfcTemp\2026-11-13" --component U0500 U0900 --low 40 --high 160 --output "D:\SPI\reports\area_40_160"
+```
+
+完整參數與統計範圍見 [元件面積閾值試算](docs/spi_statistics.md#元件面積閾值試算)。
+
 ## 舊版本切換
 
 停止舊程式，換成新版設定並移除 database、state_root、history_root 與 minifi.poll_seconds。舊 SQLite、state/history 及既有備份可留存查閱，新版不會刪除它們。先前使用 run_id/input_csv/raw 的備份不會自動搬移；後續處理使用新的平鋪結構。

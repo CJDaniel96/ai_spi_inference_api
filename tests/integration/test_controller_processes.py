@@ -7,12 +7,17 @@ import sys
 import time
 from datetime import date
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from app.application.controller import Controller
 from app.infrastructure.async_io import call_io
-from app.infrastructure.deadline_io import DeadlineExceeded, DeadlineIO
+from app.infrastructure.deadline_io import (
+    DeadlineExceeded,
+    DeadlineIO,
+    IOWorkerStillRunning,
+)
 from app.infrastructure.inference.resident_process import ResidentObbRuntime
 from tests.helpers import FakeResidentModel, make_config, write_job
 
@@ -70,6 +75,32 @@ def test_blocked_io_is_terminated_while_controller_loop_keeps_running(tmp_path):
             lane.close()
 
     asyncio.run(run())
+
+
+def test_deadline_lane_retains_worker_until_delayed_exit():
+    lane = DeadlineIO()
+    process = Mock()
+    process.is_alive.return_value = True
+    connection = Mock()
+    lane._process = process
+    lane._connection = connection
+    lane._stop_at = time.monotonic() - 1
+
+    with pytest.raises(IOWorkerStillRunning) as failed_stop:
+        lane.poll()
+    assert isinstance(failed_stop.value.__context__, DeadlineExceeded)
+    with pytest.raises(IOWorkerStillRunning):
+        lane.submit(abs, -1, deadline_at=time.time() + 1)
+    with pytest.raises(IOWorkerStillRunning):
+        lane.close()
+    connection.close.assert_called_once()
+    process.terminate.assert_called_once()
+    process.kill.assert_called_once()
+    assert lane._process is process
+
+    process.is_alive.return_value = False
+    lane.close()
+    assert lane._process is None
 
 
 def test_cli_without_model_returns_protection_result_and_uses_one_config(tmp_path):
