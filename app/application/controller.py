@@ -42,6 +42,13 @@ from app.infrastructure.output.sinic_csv_output import PublishCompletionUnknown
 from app.infrastructure.run_record import InspectionRun, write_report
 
 
+def _needs_marker(record):
+    return record["status"] == "RETURNED" and record["marker_status"] not in {
+        "done",
+        "skipped_missing",
+    }
+
+
 class ReportPersistenceError(Exception):
     """Stop rather than silently losing the execution's JSON report."""
 
@@ -498,16 +505,21 @@ class Controller:
                 expected_signature=run.source_signatures.get(name),
             )
         except Exception as exc:
+            missing = isinstance(exc, FileNotFoundError)
+            event = "source.mark_skipped" if missing else "source.mark_failed"
             record.update(
-                marker_status="failed", marker_error=f"{type(exc).__name__}: {exc}"
+                marker_status="skipped_missing" if missing else "failed",
+                marker_error=f"{type(exc).__name__}: {exc}",
             )
             self.log.warning(
-                "event=source.mark_failed job_id=%s source_csv=%s error=%s",
+                "event=%s job_id=%s source_csv=%s error=%s",
+                event,
                 run.job_id,
                 name,
                 record["marker_error"],
             )
         else:
+            event = "source.marked"
             record.update(
                 marker_status="done",
                 marked_at=time.time(),
@@ -515,13 +527,7 @@ class Controller:
                 marker_error=None,
             )
             self._deferred.pop((Path(run.source_folder), name), None)
-        await self._save(
-            run,
-            lane,
-            "source.marked"
-            if record["marker_status"] == "done"
-            else "source.mark_failed",
-        )
+        await self._save(run, lane, event)
 
     def _defer_background(self, run):
         base = self.config.runtime.background_retry_seconds
@@ -531,7 +537,7 @@ class Controller:
 
     async def _finish(self, run, lane):
         for name, record in run.publications.items():
-            if record["status"] == "RETURNED" and record["marker_status"] != "done":
+            if _needs_marker(record):
                 await self._mark(run, name, record, lane)
         returned = tuple(
             name
@@ -562,10 +568,7 @@ class Controller:
                 run.export_status, run.export_error = "complete", None
             finally:
                 run.export_finished_at = time.time()
-        pending_marker = any(
-            r["status"] == "RETURNED" and r["marker_status"] != "done"
-            for r in run.publications.values()
-        )
+        pending_marker = any(_needs_marker(r) for r in run.publications.values())
         if run.status in {"DONE", "MARK_PENDING"}:
             run.status = "MARK_PENDING" if pending_marker else "DONE"
         pending = pending_marker or run.export_status == "pending"

@@ -820,11 +820,11 @@ def test_background_ping_failure_retries_without_redelivery(tmp_path, monkeypatc
     runtime = FakeRuntime()
     controller = Controller(config, runtime, io_factory=AsyncTestIO)
 
-    def missing(*args, **kwargs):
-        raise FileNotFoundError("missing CSV")
+    def denied(*args, **kwargs):
+        raise PermissionError("rename denied")
 
     with monkeypatch.context() as patch:
-        patch.setattr(module, "mark_done", missing)
+        patch.setattr(module, "mark_done", denied)
         job = next(iter(asyncio.run(controller.run(once=True)).values()))
     assert job.background_failures == 2
 
@@ -895,3 +895,26 @@ def test_windows_memory_counters_use_bytes(monkeypatch):
         "available_ram_bytes=12288 commit_bytes=20480 "
         "commit_limit_bytes=32768 system_processes=42"
     )
+
+
+def test_missing_source_skips_only_that_marker(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    write_job(config, csv_count=2)
+    original = module.mark_done
+
+    def mark(source, *args, **kwargs):
+        if source.stem.endswith("board0"):
+            source.unlink(missing_ok=True)
+        return original(source, *args, **kwargs)
+
+    monkeypatch.setattr(module, "mark_done", mark)
+    controller = Controller(config, FakeRuntime(), io_factory=AsyncTestIO)
+    job = next(iter(asyncio.run(controller.run(once=True)).values()))
+    assert job.status == "DONE"
+    assert job.export_status == "complete"
+    assert not controller._background_runs
+    records = {r["marker_status"]: r for r in job.publications.values()}
+    assert set(records) == {"done", "skipped_missing"}
+    skipped = records["skipped_missing"]
+    assert skipped["marker_attempts"] == 1
+    assert "FileNotFoundError" in skipped["marker_error"]
