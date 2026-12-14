@@ -185,3 +185,18 @@ component_area_statistics.bat "D:\AI_SPI\sfcTemp\2026-11-13" --component U0500 U
 `scope=all` 表示全部符合元件的資料；`scope=appearance_ok` 表示只分析 AI 外觀 OK。`total_count` 只包含有效且符合篩選的資料，等於 `ok_count + ng_count`；`ng_count = low_ng_count + high_ng_count`。`matched_count` 則等於 `total_count + excluded_ai_ng_count + invalid_count`。比例的分母為 `total_count`，無有效資料時留白，不把缺少資料當成 0% NG。
 
 終端機也會直接顯示各元件的總數、OK、NG、上下限 NG、異常及排除數量。數值無效時排除該列；CSV 缺少必要欄位或結構損壞時整份排除並記錄錯誤。有任何錯誤，或任一指定元件沒有有效資料時，exit code 為 1；參數錯誤為 2，完成且有有效資料則為 0。試算不同門檻時，建議分別輸出到 `area_10_160`、`area_40_160` 等目錄，方便比較。
+
+## 日期區間內的模型、面積與體積 OK／NG
+
+在專案根目錄執行，預設使用 config/ai_server.json 的 paths.backup_output_root。可用 --backup 指定另一份備份根目錄。
+
+```bat
+judgement_statistics.bat --start-date 2026-11-01 --end-date 2026-11-30
+python -m app.tools.judgement_statistics --backup "D:\SPI\backup" --start-date 2026-11-01 --end-date 2026-11-30 --output reports
+```
+
+按 YYYY-MM-DD/job_id/ai_result/manifest.json 的資料夾日期篩選，含首尾日。每筆正常 processed CSV 資料列計一次，排除 fallback 並於終端顯示排除筆數。缺少必要稽核欄位或資料與 manifest 不符時停止並提示來源。
+
+輸出 judgement_起日_迄日.csv（UTF-8 BOM），同區間重跑會覆寫。先列合計，再列有資料的各日。模型外觀、面積實判與體積實判取自 ai_rule_checks 的 yolo_obb、area、volume。跳過的項目列為未判定。最終結果取自 is_pass。佔總數以所有正常列為分母，佔已判定只用該項 OK 加 NG，無判定時留白。
+
+全量重算包含外觀 NG 的資料，分別套用備份中的元件規則或舊版 CSV 上下限，含邊界。無規則來源或缺少元件規則快照時列為無資料。同一列可能多項 NG，各項 NG 不可相加當作最終 NG。
