@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import multiprocessing
 import time
+import traceback
 from collections.abc import Callable
 from multiprocessing.connection import Connection
 from typing import Any
@@ -35,6 +36,12 @@ def _serve(connection: Connection) -> None:
                 result = function(*args, **kwargs)
                 connection.send((True, result))
             except Exception as exc:
+                if isinstance(exc, MemoryError):
+                    # Pickling an exception drops its original worker traceback.
+                    try:
+                        exc.add_note(traceback.format_exc())
+                    except MemoryError:
+                        pass
                 connection.send((False, exc))
     except (EOFError, BrokenPipeError, OSError):
         pass

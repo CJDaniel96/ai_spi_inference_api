@@ -41,6 +41,7 @@ class InspectionRun:
     export_started_at: float | None = None
     export_finished_at: float | None = None
     export_error: str | None = None
+    background_failures: int = 0
     next_background_at: float = 0
 
     @property

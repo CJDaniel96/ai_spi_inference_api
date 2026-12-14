@@ -156,3 +156,19 @@ def test_cli_config_check_does_not_load_model_libraries(tmp_path):
         [sys.executable, "-c", program], capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
+
+
+def simulate_allocation_failure():
+    raise MemoryError("test allocation")
+
+
+def test_worker_memory_error_preserves_origin():
+    lane = DeadlineIO()
+    try:
+        with pytest.raises(MemoryError) as error:
+            asyncio.run(
+                call_io(lane, simulate_allocation_failure, deadline_at=time.time() + 10)
+            )
+        assert "in simulate_allocation_failure" in error.value.__notes__[0]
+    finally:
+        lane.close()

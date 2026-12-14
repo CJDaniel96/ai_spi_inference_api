@@ -812,3 +812,86 @@ def test_crop_setting_is_recorded_while_backup_keeps_full_original_image(tmp_pat
     assert report["config_snapshot"]["inference"]["obb"]["center_crop_ratio"] == 0.6
     manifest = json.loads(Path(job.result_manifest_path).read_text())
     assert manifest["inspection_metadata"]["preprocessing"]["center_crop_ratio"] == 0.6
+
+
+def test_background_ping_failure_retries_without_redelivery(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    write_job(config)
+    runtime = FakeRuntime()
+    controller = Controller(config, runtime, io_factory=AsyncTestIO)
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("missing CSV")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "mark_done", missing)
+        job = next(iter(asyncio.run(controller.run(once=True)).values()))
+    assert job.background_failures == 2
+
+    def disconnect():
+        raise BrokenPipeError("pipe closed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.ingest_io, "ping", disconnect)
+        before = module.time.time()
+        asyncio.run(controller._maintenance(once=True))
+    assert job.background_failures == 3
+    assert (
+        job.next_background_at >= before + 4 * config.runtime.background_retry_seconds
+    )
+    assert job.status == "MARK_PENDING"
+    assert job.run_id in controller._background_runs
+
+    def unexpected_delivery(*args, **kwargs):
+        pytest.fail("already delivered")
+
+    monkeypatch.setattr(module, "publish_csv", unexpected_delivery)
+    asyncio.run(controller._maintenance(once=True))
+    assert job.status == "DONE"
+    assert job.background_failures == 0
+    assert not controller._background_runs
+    assert runtime.calls == 1
+
+
+def test_processing_memory_error_logs_traceback(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    config = make_config(tmp_path)
+    write_job(config)
+    controller = Controller(config, FakeRuntime(), io_factory=AsyncTestIO)
+
+    async def fail(*args):
+        raise MemoryError("allocation failed")
+
+    monkeypatch.setattr(controller, "_prepare_input", fail)
+    controller.log = Mock()
+    job = next(iter(asyncio.run(controller.run(once=True)).values()))
+    assert job.status == "FAILED"
+    assert job.last_error == "MemoryError: allocation failed"
+    controller.log.exception.assert_called_once()
+    assert job.job_id in controller.log.exception.call_args.args
+
+
+def test_windows_memory_counters_use_bytes(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+
+    from app.infrastructure import memory_status as counters
+
+    def read_info(pointer, size):
+        info = ctypes.cast(pointer, ctypes.POINTER(counters._PerformanceInformation))
+        assert size == ctypes.sizeof(info.contents)
+        info.contents.PageSize = 4096
+        info.contents.PhysicalAvailable = 3
+        info.contents.CommitTotal = 5
+        info.contents.CommitLimit = 8
+        info.contents.ProcessCount = 42
+        return True
+
+    monkeypatch.setattr(counters, "sys", SimpleNamespace(platform="win32"))
+    api = SimpleNamespace(psapi=SimpleNamespace(GetPerformanceInfo=read_info))
+    monkeypatch.setattr(ctypes, "windll", api, raising=False)
+    assert counters.memory_status() == (
+        "available_ram_bytes=12288 commit_bytes=20480 "
+        "commit_limit_bytes=32768 system_processes=42"
+    )

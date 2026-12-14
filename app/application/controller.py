@@ -37,6 +37,7 @@ from app.infrastructure.deadline_io import (
 )
 from app.infrastructure.input.sinic_folder_input import FileSettleTracker
 from app.infrastructure.local_store import ControllerLock
+from app.infrastructure.memory_status import memory_status
 from app.infrastructure.output.sinic_csv_output import PublishCompletionUnknown
 from app.infrastructure.run_record import InspectionRun, write_report
 
@@ -522,6 +523,12 @@ class Controller:
             else "source.mark_failed",
         )
 
+    def _defer_background(self, run):
+        base = self.config.runtime.background_retry_seconds
+        delay = min(base * 2 ** min(run.background_failures, 20), max(base, 300))
+        run.background_failures += 1
+        run.next_background_at = time.time() + delay
+
     async def _finish(self, run, lane):
         for name, record in run.publications.items():
             if record["status"] == "RETURNED" and record["marker_status"] != "done":
@@ -555,17 +562,20 @@ class Controller:
                 run.export_status, run.export_error = "complete", None
             finally:
                 run.export_finished_at = time.time()
-        run.next_background_at = (
-            time.time() + self.config.runtime.background_retry_seconds
-        )
         pending_marker = any(
             r["status"] == "RETURNED" and r["marker_status"] != "done"
             for r in run.publications.values()
         )
         if run.status in {"DONE", "MARK_PENDING"}:
             run.status = "MARK_PENDING" if pending_marker else "DONE"
+        pending = pending_marker or run.export_status == "pending"
+        if pending:
+            self._defer_background(run)
+        else:
+            run.background_failures = 0
+            run.next_background_at = 0
         await self._save(run, lane, "job.report_updated")
-        if pending_marker or run.export_status == "pending":
+        if pending:
             self._background_runs[run.run_id] = run
         else:
             self._background_runs.pop(run.run_id, None)
@@ -619,6 +629,17 @@ class Controller:
             run.status, run.reason = "INTERRUPTED", "process_stopped"
             raise
         except Exception as exc:
+            if isinstance(exc, MemoryError):
+                self.log.error(
+                    "event=memory.exhausted job_id=%s %s", run.job_id, memory_status()
+                )
+            self.log.exception(
+                "event=job.processing_failed job_id=%s run_id=%s stage=%s images=%s",
+                run.job_id,
+                run.run_id,
+                run.status,
+                run.image_count,
+            )
             run.status, run.reason, run.last_error = (
                 "FAILED",
                 "processing_failure",
@@ -683,7 +704,19 @@ class Controller:
                     continue
                 if not once and time.time() < run.next_background_at:
                     continue
-                lane = await self._new_lane()
+                try:
+                    lane = await self._new_lane()
+                except (OSError, EOFError, MemoryError):
+                    # Startup ping failed before any marker or export was attempted.
+                    self._defer_background(run)
+                    self.log.exception(
+                        "event=maintenance.start_failed job_id=%s run_id=%s "
+                        "next_background_at=%s",
+                        run.job_id,
+                        run.run_id,
+                        run.next_background_at,
+                    )
+                    continue
                 try:
                     await self._finish(run, lane)
                 finally:
